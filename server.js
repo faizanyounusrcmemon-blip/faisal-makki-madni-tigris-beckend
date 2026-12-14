@@ -10,6 +10,7 @@ import dotenv from 'dotenv';
 import pg from 'pg';
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { hashPassword, verifyPassword, newToken, hashToken } from './lib-auth.js';
+import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 
 dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -61,6 +62,28 @@ app.get('/health', wrap(async (_req, res) => {
   try { await q('select 1'); db = true; } catch {}
   res.json({ ok: true, service: 'makki-madni-backend', database: db });
 }));
+
+async function getTigrisBucketUsage(targetBucket) {
+  let continuationToken;
+  let totalFiles = 0;
+  let totalBytes = 0;
+
+  do {
+    const page = await s3.send(new ListObjectsV2Command({
+      Bucket: targetBucket,
+      ContinuationToken: continuationToken
+    }));
+
+    for (const obj of page.Contents || []) {
+      totalFiles += 1;
+      totalBytes += Number(obj.Size || 0);
+    }
+
+    continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  return { files: totalFiles, bytes: totalBytes };
+}
 
 // ------------------------------------------------------------------ auth
 const attempts = new Map(); // ip -> {count, resetAt}
@@ -338,6 +361,20 @@ const upload = multer({
     cb(ok ? null : new Error('Unsupported file type.'), ok);
   }
 });
+
+app.get('/api/admin/usage', requireAdmin, wrap(async (_req, res) => {
+  const [dbSize, tigrisUsage] = await Promise.all([
+    q('select pg_database_size(current_database())::bigint as bytes'),
+    getTigrisBucketUsage(bucket)
+  ]);
+
+  res.json({
+    database_bytes: Number(dbSize.rows[0].bytes),
+    storage_bytes: tigrisUsage.bytes,
+    storage_files: tigrisUsage.files,
+    measured_at: new Date().toISOString()
+  });
+}));
 
 // Admin check happens BEFORE multer reads the body, so strangers can't push 50 MB uploads at us.
 app.post('/api/upload', requireAdmin, upload.single('file'), wrap(async (req, res) => {
