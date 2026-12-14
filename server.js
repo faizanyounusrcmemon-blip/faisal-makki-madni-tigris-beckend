@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import dotenv from 'dotenv';
 import pg from 'pg';
-import { hashPassword, verifyPassword, newToken, hashToken } from './lib-auth.js';
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import { hashPassword, verifyPassword, newToken, hashToken } from './lib-auth.js';
 
 dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -121,7 +121,6 @@ app.post('/api/auth/login', wrap(async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const { rows } = await q('select id, password_hash from website_admins where email = $1', [email]);
-  // always run a hash comparison so timing doesn't reveal whether the email exists
   const ok = await verifyPassword(password, rows[0]?.password_hash || 'scrypt$00$00');
   if (!rows[0] || !ok) {
     loginFailed(ip);
@@ -152,7 +151,7 @@ app.post('/api/auth/change-password', requireAdmin, wrap(async (req, res) => {
   const { rows } = await q('select password_hash from website_admins where id = $1', [req.admin.id]);
   if (!await verifyPassword(String(cur), rows[0].password_hash)) return res.status(401).json({ error: 'Purana password galat hai.' });
   await q('update website_admins set password_hash = $1 where id = $2', [await hashPassword(String(next)), req.admin.id]);
-  await q('delete from admin_sessions where admin_id = $1', [req.admin.id]); // sign out everywhere
+  await q('delete from admin_sessions where admin_id = $1', [req.admin.id]);
   res.json({ ok: true });
 }));
 
@@ -176,7 +175,6 @@ function cleanRow(body) {
   return out;
 }
 
-// Public: only visible rows. Admin (Bearer token + ?all=1): everything.
 app.get('/api/content/:table', wrap(async (req, res) => {
   const table = tableOf(req);
   if (!table) return res.status(404).json({ error: 'Unknown table.' });
@@ -226,7 +224,7 @@ app.delete('/api/content/:table/:id', requireAdmin, wrap(async (req, res) => {
 }));
 
 // ------------------------------------------------------------------ analytics (public write, admin read)
-const trackBuckets = new Map(); // visitor -> {n, resetAt}
+const trackBuckets = new Map();
 function trackAllowed(key) {
   const now = Date.now();
   const r = trackBuckets.get(key);
@@ -293,14 +291,15 @@ app.get('/api/admin/analytics', requireAdmin, wrap(async (_req, res) => {
 }));
 
 app.get('/api/admin/usage', requireAdmin, wrap(async (_req, res) => {
-  const [dbSize, files] = await Promise.all([
+  const [dbSize, tigrisUsage] = await Promise.all([
     q('select pg_database_size(current_database())::bigint as bytes'),
-    q('select coalesce(sum(size_bytes),0)::bigint as bytes, count(*)::int as files from website_uploads')
+    getTigrisBucketUsage(bucket)
   ]);
+
   res.json({
     database_bytes: Number(dbSize.rows[0].bytes),
-    storage_bytes: Number(files.rows[0].bytes),
-    storage_files: files.rows[0].files,
+    storage_bytes: tigrisUsage.bytes,
+    storage_files: tigrisUsage.files,
     measured_at: new Date().toISOString()
   });
 }));
@@ -361,21 +360,6 @@ const upload = multer({
   }
 });
 
-app.get('/api/admin/usage', requireAdmin, wrap(async (_req, res) => {
-  const [dbSize, tigrisUsage] = await Promise.all([
-    q('select pg_database_size(current_database())::bigint as bytes'),
-    getTigrisBucketUsage(bucket)
-  ]);
-
-  res.json({
-    database_bytes: Number(dbSize.rows[0].bytes),
-    storage_bytes: tigrisUsage.bytes,
-    storage_files: tigrisUsage.files,
-    measured_at: new Date().toISOString()
-  });
-}));
-
-// Admin check happens BEFORE multer reads the body, so strangers can't push 50 MB uploads at us.
 app.post('/api/upload', requireAdmin, upload.single('file'), wrap(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Upload file missing hai.' });
   if (!publicMediaBaseUrl) return res.status(500).json({ error: 'PUBLIC_MEDIA_BASE_URL Render Environment Variables mein set karein.' });
@@ -396,7 +380,7 @@ app.post('/api/upload', requireAdmin, upload.single('file'), wrap(async (req, re
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'File 50 MB se bari hai.' });
   console.error('Request error:', error?.message);
-  const bad = error?.code === '22P02'; // invalid uuid etc.
+  const bad = error?.code === '22P02';
   res.status(bad ? 400 : 500).json({ error: bad ? 'Invalid request.' : (error?.message || 'Server error.') });
 });
 
